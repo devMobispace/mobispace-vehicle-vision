@@ -1,5 +1,5 @@
 # train_multitask_classifier.py
-# Multi-task: Model (class) + Year "generation buckets"
+# Multi-task: Model (class) + Year "generation buckets" using TRUE year from CSV
 # Spyder + Windows + CUDA friendly; listing-level split; ONNX export with two outputs
 
 import os
@@ -8,9 +8,10 @@ os.environ["OMP_NUM_THREADS"] = "1"
 
 import sys
 import re
+import csv
 import random
 from pathlib import Path
-from collections import defaultdict, Counter
+from collections import defaultdict
 
 import numpy as np
 import torch
@@ -22,17 +23,22 @@ from PIL import Image, ImageFile
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 Image.MAX_IMAGE_PIXELS = None
 
-import matplotlib.pyplot as plt
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
-# defaults for spyder
+# =========================
+# Spyder-friendly defaults
+# =========================
 def get_args():
     running_in_spyder = hasattr(sys, "ps1") or ("spyder" in sys.modules)
     if running_in_spyder:
         class Args:
+            # INPUTS
             data_dir   = r"D:\goo_honda_scraper\exteriors_by_model"
+            csv_path   = r"D:\goo_honda_scraper\goo_honda_dataset\honda_popular_listings.csv"
             base_dir   = r"D:\goo_honda_scraper"  # global base for outputs
-            run_name   = "multitask_efficientnet_b0_256"
+            run_name   = "multitask_efficientnet_b0_256"  # folder created underneath base_dir
+
+            # TRAINING
             epochs     = 15
             batch_size = 24
             lr         = 3e-4
@@ -40,8 +46,10 @@ def get_args():
             use_mixup  = True
             mixup_alpha = 0.2
             seed       = 42
-            # Year buckets (edit these ranges/labels as you like)
-            # (start_year_inclusive, end_year_inclusive, label)
+            year_loss_weight = 1.0
+
+            # ---- Year buckets (EDIT HERE) ----
+            # 5-bucket schema (default)
             year_buckets = [
                 (0,    2016, "≤2016"),
                 (2017, 2019, "2017-2019"),
@@ -49,13 +57,18 @@ def get_args():
                 (2023, 2024, "2023-2024"),
                 (2025, 9999, "2025+"),
             ]
-            # loss weight for year head (λ)
-            year_loss_weight = 1.0
+            # >>> To switch to 3 buckets, replace with e.g.:
+            # year_buckets = [
+            #     (0,    2019, "≤2019"),
+            #     (2020, 2022, "2020-2022"),
+            #     (2023, 9999, "2023+"),
+            # ]
         return Args()
     else:
         import argparse
-        p = argparse.ArgumentParser(description="Train multi-task classifier: model + year buckets")
+        p = argparse.ArgumentParser(description="Train multi-task classifier: model + year buckets (from CSV)")
         p.add_argument('--data_dir', type=str, required=True)
+        p.add_argument('--csv_path', type=str, required=True)
         p.add_argument('--base_dir', type=str, default=r"D:\goo_honda_scraper")
         p.add_argument('--run_name', type=str, default="multitask_efficientnet_b0_256")
         p.add_argument('--epochs', type=int, default=15)
@@ -66,11 +79,14 @@ def get_args():
         p.add_argument('--mixup_alpha', type=float, default=0.2)
         p.add_argument('--seed', type=int, default=42)
         p.add_argument('--year_loss_weight', type=float, default=1.0)
-        # year buckets via CLI is cumbersome; edit in code if needed
         return p.parse_args()
 
-# Year bucket helpers
+# =========================
+# Helpers
+# =========================
+IMG_EXTS = ('.jpg', '.jpeg', '.png', '.bmp', '.webp')
 YEAR_SUFFIX_PAT = re.compile(r"_(19|20)\d{2}$")
+LISTING_ID_PAT  = re.compile(r"^\d{3}$")  # '001'..'999'
 
 def strip_year_suffix(model_dir_name: str):
     """Return (model_name_wo_year, year_int or None) from '<MODEL>_<YYYY>'."""
@@ -92,16 +108,44 @@ def make_year_bucket_fn(bucket_defs):
         for i, (a, b, lbl) in enumerate(ranges):
             if a <= year <= b:
                 return i, lbl
-        # If no match, put into last bucket
         return len(ranges) - 1, ranges[-1][2]
     return assign, labels
-
-# Data
-IMG_EXTS = ('.jpg', '.jpeg', '.png', '.bmp', '.webp')
 
 def list_images(folder: Path):
     return [str(p) for p in sorted(folder.iterdir()) if p.suffix.lower() in IMG_EXTS]
 
+def read_csv_listing_years(csv_path: Path):
+    """
+    Build mapping: (model_name_wo_year, listing_id) -> true_year (int)
+    We parse the 'folder' column to recover model dir & listing folder reliably.
+    """
+    idx = {}
+    with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            try:
+                year = int(str(row.get("year", "")).strip())
+            except Exception:
+                continue
+            folder_str = str(row.get("folder", "")).strip()
+            if not folder_str:
+                continue
+            p = Path(folder_str)
+            listing_id = p.name  # '001'
+            if not LISTING_ID_PAT.match(listing_id):
+                # try to coerce e.g. '1' -> '001'
+                try:
+                    listing_id = f"{int(listing_id):03d}"
+                except Exception:
+                    continue
+            model_dir = p.parent.name  # 'ホンダ N-BOX_2025' (may be 'wrong' year)
+            model_name, _ = strip_year_suffix(model_dir)
+            idx[(model_name, listing_id)] = year
+    return idx
+
+# =========================
+# Dataset
+# =========================
 class MultiTaskDataset(Dataset):
     def __init__(self, items, transform=None):
         """
@@ -117,42 +161,49 @@ class MultiTaskDataset(Dataset):
             img = self.transform(img)
         return img, (y_model, y_year)
 
-def build_listing_level_splits(data_dir: Path, year_bucket_fn, year_labels, seed=42):
+def build_listing_level_splits_from_csv(data_dir: Path,
+                                        csv_map: dict,
+                                        year_bucket_fn,
+                                        year_labels,
+                                        seed=42):
     """
-    data_dir: exteriors_by_model root
-      expects subdirs like '<MODEL>_<YYYY>' (e.g., 'ホンダ シビック_2021')
-      with child dirs per listing id ('001', '002', ...)
-    year_bucket_fn: fn(year:int)->(yb_idx, yb_label)
-    year_labels: list of bucket labels in fixed order
-    Returns:
-      model_class_names: sorted unique model names (no year suffix)
-      year_class_names: year_labels (as provided)
-      train_items / val_items / test_items: list of (img_path, model_idx, year_idx)
+    Build (model, year_bucket, listing) items by reading TRUE year from csv_map.
+    - data_dir: exteriors_by_model root
+      expects subdirs '<MODEL>_2025' (or anything); inside -> listing folders '001', '002', ...
+    - csv_map: {(model_name_wo_year, listing_id) -> true_year}
     """
-    # Discover (model, year_bucket, listing) groups
     per_listing = []
     model_names_set = set()
 
-    for model_year_dir in sorted([d for d in data_dir.iterdir() if d.is_dir()]):
-        model_name, year = strip_year_suffix(model_year_dir.name)
-        if year is None:
-            # skip entries without year; or put into a fallback bucket if you prefer
-            continue
-        yb_idx, _ = year_bucket_fn(year)
-        model_names_set.add(model_name)
-
-        listing_dirs = [d for d in sorted(model_year_dir.iterdir()) if d.is_dir()]
+    # Walk exteriors_by_model
+    for model_dir in sorted([d for d in data_dir.iterdir() if d.is_dir()]):
+        model_name, _ = strip_year_suffix(model_dir.name)  # ignore suffix here
+        listing_dirs = [d for d in sorted(model_dir.iterdir()) if d.is_dir()]
         for ld in listing_dirs:
+            listing_id = ld.name
+            if not LISTING_ID_PAT.match(listing_id):
+                # coerce if needed
+                try:
+                    listing_id = f"{int(listing_id):03d}"
+                except Exception:
+                    continue
+            # Lookup TRUE year from CSV
+            true_year = csv_map.get((model_name, listing_id), None)
+            if true_year is None:
+                # skip listings we can't label with a year
+                continue
+            yb_idx, _ = year_bucket_fn(int(true_year))
             imgs = list_images(ld)
             if imgs:
-                per_listing.append( (model_name, yb_idx, imgs) )
+                per_listing.append((model_name, yb_idx, imgs))
+                model_names_set.add(model_name)
 
+    # Build class name lists
     model_class_names = sorted(model_names_set)
     model_to_idx = {m:i for i,m in enumerate(model_class_names)}
-    # year classes are fixed order from config
     year_class_names = list(year_labels)
 
-    # Shuffle and split by listing (no leakage)
+    # Shuffle & split by listing
     random.seed(seed)
     random.shuffle(per_listing)
     total = len(per_listing)
@@ -162,7 +213,7 @@ def build_listing_level_splits(data_dir: Path, year_bucket_fn, year_labels, seed
     val_list   = per_listing[train_n:train_n+val_n]
     test_list  = per_listing[train_n+val_n:]
 
-    # Ensure every model appears in train (year buckets already global)
+    # Ensure every model appears in train
     train_models = {m for (m, _, _) in train_list}
     for tup in val_list[:]:
         m, yb, imgs = tup
@@ -173,7 +224,6 @@ def build_listing_level_splits(data_dir: Path, year_bucket_fn, year_labels, seed
         if m not in train_models:
             train_list.append(tup); test_list.remove(tup); train_models.add(m)
 
-    # Flatten listings -> items
     def flatten(listings):
         items = []
         for m, yb, imgs in listings:
@@ -187,7 +237,9 @@ def build_listing_level_splits(data_dir: Path, year_bucket_fn, year_labels, seed
         flatten(train_list), flatten(val_list), flatten(test_list)
     )
 
+# =========================
 # Model
+# =========================
 class MultiTaskEffNet(nn.Module):
     def __init__(self, backbone: str, n_model: int, n_year: int):
         super().__init__()
@@ -205,8 +257,7 @@ class MultiTaskEffNet(nn.Module):
                 eff = models.efficientnet_b0(pretrained=True)
 
         in_feat = eff.classifier[1].in_features
-        # remove final linear; keep pooled features
-        eff.classifier[1] = nn.Identity()
+        eff.classifier[1] = nn.Identity()  # keep pooled features
         self.backbone = eff
         self.head_model = nn.Linear(in_feat, n_model)
         self.head_year  = nn.Linear(in_feat, n_year)
@@ -217,7 +268,9 @@ class MultiTaskEffNet(nn.Module):
         logits_year  = self.head_year(feat)
         return logits_model, logits_year
 
+# =========================
 # MixUp
+# =========================
 def mixup(x, y_model, y_year, alpha=0.2):
     if alpha <= 0:
         return x, y_model, y_year, None
@@ -229,11 +282,9 @@ def mixup(x, y_model, y_year, alpha=0.2):
     yy_a, yy_b = y_year, y_year[idx]
     return mixed_x, (ym_a, ym_b), (yy_a, yy_b), lam
 
+# =========================
 # Train/Eval
-def accuracy(logits, y):
-    preds = logits.argmax(1)
-    return (preds == y).float().mean().item()
-
+# =========================
 def train_one_epoch(model, loader, device, optimizer, criterion_m, criterion_y,
                     use_mixup=False, mixup_alpha=0.2, log_every=50):
     model.train()
@@ -253,7 +304,6 @@ def train_one_epoch(model, loader, device, optimizer, criterion_m, criterion_y,
             loss_m = lam * criterion_m(logits_m, ym_a) + (1 - lam) * criterion_m(logits_m, ym_b)
             loss_y = lam * criterion_y(logits_y, yy_a) + (1 - lam) * criterion_y(logits_y, yy_b)
             loss = loss_m + loss_y
-            # approximate accs vs ym_a / yy_a
             m_correct += (logits_m.argmax(1) == ym_a).sum().item()
             y_correct += (logits_y.argmax(1) == yy_a).sum().item()
             total += ym_a.size(0)
@@ -305,11 +355,15 @@ def validate(model, loader, device, criterion_m, criterion_y, log_every=50):
             m_correct / max(total, 1),
             y_correct / max(total, 1))
 
+# =========================
 # Main
+# =========================
 def main():
     args = get_args()
     data_dir = Path(args.data_dir).resolve()
+    csv_path = Path(args.csv_path).resolve()
     assert data_dir.exists(), f"Data dir not found: {data_dir}"
+    assert csv_path.exists(), f"CSV not found: {csv_path}"
 
     BASE_DIR = Path(args.base_dir).resolve()
     OUT_DIR = (BASE_DIR / args.run_name)
@@ -329,22 +383,24 @@ def main():
     # year bucketer
     bucket_fn, year_labels = make_year_bucket_fn(args.year_buckets)
 
-    # Build listing-level splits
+    # ---- NEW: read TRUE years from CSV
+    csv_map = read_csv_listing_years(csv_path)
+    print(f"CSV mapping loaded: {len(csv_map)} listings with year labels")
+
+    # Build listing-level splits using CSV years
     (model_names, year_class_names,
-     train_items, val_items, test_items) = build_listing_level_splits(
-        data_dir, bucket_fn, year_labels, seed=args.seed
+     train_items, val_items, test_items) = build_listing_level_splits_from_csv(
+        data_dir, csv_map, bucket_fn, year_labels, seed=args.seed
     )
 
     print(f"Models: {len(model_names)} | Year buckets: {len(year_class_names)}")
     print(f"Train imgs: {len(train_items)} | Val imgs: {len(val_items)} | Test imgs: {len(test_items)}")
 
     # Save label lists
-    with open(OUT_DIR / "labels_model.txt", "w", encoding="utf-8") as f:
-        for n in model_names: f.write(n + "\n")
-    with open(OUT_DIR / "labels_year.txt", "w", encoding="utf-8") as f:
-        for n in year_class_names: f.write(n + "\n")
+    (OUT_DIR / "labels_model.txt").write_text("\n".join(model_names), encoding="utf-8")
+    (OUT_DIR / "labels_year.txt").write_text("\n".join(year_class_names), encoding="utf-8")
 
-    # Save or reuse test split file (paths relative to data_dir)
+    # Save or reuse test split (paths relative to data_dir)
     if not TEST_SPLIT_FILE.exists():
         with open(TEST_SPLIT_FILE, "w", encoding="utf-8") as f:
             for p, _, _ in test_items:
@@ -373,8 +429,8 @@ def main():
     train_ds = MultiTaskDataset(train_items, transform=train_tf)
     val_ds   = MultiTaskDataset(val_items,   transform=eval_tf)
 
-    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=0)
-    val_loader   = DataLoader(val_ds,   batch_size=args.batch_size, shuffle=False, num_workers=0)
+    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=0, pin_memory=True)
+    val_loader   = DataLoader(val_ds,   batch_size=args.batch_size, shuffle=False, num_workers=0, pin_memory=True)
 
     # Sanity batch
     try:
@@ -397,7 +453,7 @@ def main():
     last_path = OUT_DIR / "last_model_multitask.pt"
     ckpt_path = OUT_DIR / "checkpoint_last.pt"
 
-    best_score = -1.0  # we’ll maximize mean(val_acc_model, val_acc_year)
+    best_score = -1.0  # maximize mean(val_acc_model, val_acc_year)
 
     # Train
     for epoch in range(1, args.epochs + 1):
@@ -446,7 +502,7 @@ def main():
         input_names=["input"], output_names=["output_model","output_year"],
         dynamic_axes={"input": {0:"batch"}, "output_model": {0:"batch"}, "output_year": {0:"batch"}},
         opset_version=13,
-        dynamo=False,   # avoid onnxscript dep
+        dynamo=False,   # avoid onnxscript dep for your env
     )
     print(f"Exported ONNX (two heads) to {onnx_path}")
 
