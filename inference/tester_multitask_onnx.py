@@ -12,14 +12,15 @@ except Exception:
     import onnxruntime as ort
     PROVIDERS = ["CPUExecutionProvider"]
 
-#  Config 
-RUN_DIR    = Path(r"")
+# === Config ===
+RUN_DIR    = Path(r"D:\goo_honda_scraper\multitask_efficientnet_b0_256")
 MODEL_ONNX = RUN_DIR / "model_multitask.onnx"
-DATA_DIR   = Path(r"")
-IMAGE_PATH = Path(r"")
+DATA_DIR   = Path(r"D:\goo_honda_scraper\exteriors_by_model")
+IMAGE_PATH = Path(r"D:\goo_honda_scraper\test_cars\test_1b.jpg")  # file or folder
 INPUT_SIZE = 256
 TOPK       = 5
 OUT_TXT    = RUN_DIR / "multitask_predictions.txt"
+# ============
 
 labels_model = (RUN_DIR / "labels_model.txt").read_text(encoding="utf-8").splitlines()
 labels_year  = (RUN_DIR / "labels_year.txt").read_text(encoding="utf-8").splitlines()
